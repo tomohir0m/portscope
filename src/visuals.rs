@@ -3,7 +3,6 @@ use crate::store::VizMode;
 use crate::theme::{with_alpha, Palette};
 use egui::{Align2, FontId, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
-use std::f32::consts::{FRAC_PI_2, TAU};
 
 #[derive(Debug, Default, Clone)]
 pub struct StageInteraction {
@@ -44,7 +43,7 @@ pub fn draw_exhibition_plate(
     };
 
     let interaction = match mode {
-        VizMode::Orbit => draw_mode_orbit(
+        VizMode::Patch => draw_mode_patch(
             &painter,
             content,
             visible_sockets,
@@ -182,19 +181,32 @@ fn draw_cutout_labels(
 }
 
 // ===========================================================================
-// 01 ORBIT — Polar Radial Port Scope
+// 01 PATCH — Architectural Port Patchbay & IANA 0–65535 Spectrum Ruler
 // ===========================================================================
 
-struct OrbitNode<'a> {
+fn port_to_ruler_t(port: u16) -> f32 {
+    // Piece-wise IANA band mapping so well-known & dev ports have generous resolution:
+    // 0..1023     -> [0.00, 0.28]
+    // 1024..49151 -> [0.28, 0.78]
+    // 49152..65535-> [0.78, 1.00]
+    let p = port as f32;
+    if p < 1024.0 {
+        (p / 1024.0) * 0.28
+    } else if p < 49152.0 {
+        0.28 + ((p - 1024.0) / (49152.0 - 1024.0)) * 0.50
+    } else {
+        0.78 + ((p - 49152.0) / (65535.0 - 49152.0)) * 0.22
+    }
+}
+
+struct PatchTile<'a> {
     socket: &'a SocketEntry,
-    pos: Pos2,
-    ring: u8, // 0 = privileged <1024, 1 = app/dev >=1024, 2 = remote peer
-    label: String,
+    peer_count: usize,
     is_watched: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_mode_orbit(
+fn draw_mode_patch(
     painter: &egui::Painter,
     area: Rect,
     sockets: &[&SocketEntry],
@@ -206,353 +218,316 @@ fn draw_mode_orbit(
     clicked_pos: Option<Pos2>,
     p: &Palette,
 ) -> StageInteraction {
-    let center = area.center();
-    let max_r = (area.width().min(area.height()) * 0.45).max(80.0);
-    let r_sys = max_r * 0.36;
-    let r_app = max_r * 0.67;
-    let r_peer = max_r * 0.96;
-
-    // Crosshairs & degree registration ticks
-    let axis_stroke = Stroke::new(1.0_f32, with_alpha(p.hairline, 180));
-    painter.line_segment(
-        [Pos2::new(center.x - r_peer - 12.0, center.y), Pos2::new(center.x + r_peer + 12.0, center.y)],
-        axis_stroke,
-    );
-    painter.line_segment(
-        [Pos2::new(center.x, center.y - r_peer - 10.0), Pos2::new(center.x, center.y + r_peer + 10.0)],
-        axis_stroke,
-    );
-    for deg in (0..360).step_by(15) {
-        let ang = (deg as f32).to_radians();
-        let tick_len = if deg % 90 == 0 { 7.0 } else if deg % 45 == 0 { 5.0 } else { 3.0 };
-        let p0 = Pos2::new(center.x + ang.cos() * r_peer, center.y + ang.sin() * r_peer);
-        let p1 = Pos2::new(
-            center.x + ang.cos() * (r_peer + tick_len),
-            center.y + ang.sin() * (r_peer + tick_len),
+    if sockets.is_empty() {
+        painter.text(
+            area.center(),
+            Align2::CENTER_CENTER,
+            "NO SOCKETS IN CURRENT FILTER",
+            FontId::monospace(11.0),
+            p.ink_dim,
         );
-        painter.line_segment([p0, p1], Stroke::new(1.0_f32, p.hairline));
+        return StageInteraction::default();
     }
 
-    // Concentric architectural orbit rings
-    painter.circle_stroke(center, r_sys, Stroke::new(1.0_f32, p.hairline));
-    painter.circle_stroke(center, r_app, Stroke::new(1.0_f32, p.hairline));
-    painter.circle_stroke(center, r_peer, Stroke::new(1.0_f32, p.rule_strong));
-
-    // Minimal orbit labels on the north-west diagonal
-    for (r, tag) in [(r_sys, "SYS <1024"), (r_app, "APP"), (r_peer, "PEER")] {
-        let lp = Pos2::new(center.x + 5.0, center.y - r + 8.0);
-        painter.text(lp, Align2::LEFT_CENTER, tag, FontId::monospace(8.5), p.ink_dim);
-    }
-
-    // Partition sockets into the 3 orbits cleanly (deduplicating listening ports by port number)
-    let mut sys_list: Vec<&SocketEntry> = Vec::new();
-    let mut app_list: Vec<&SocketEntry> = Vec::new();
-    let mut peer_list: Vec<&SocketEntry> = Vec::new();
-    let mut seen_sys_ports: HashSet<u16> = HashSet::new();
-    let mut seen_app_ports: HashSet<u16> = HashSet::new();
-    let mut seen_peers: HashSet<(String, u16)> = HashSet::new();
-
-    // Ensure selected socket is always included first in its orbit
+    // Deduplicate by (local_port, pid) so every patch tile represents a distinct port/service cleanly,
+    // while counting how many sockets/peers share that port.
+    let mut port_counts: HashMap<(u16, u32), usize> = HashMap::new();
     for &s in sockets {
-        if selected_socket_id == Some(s.id.as_str()) {
-            if s.is_listening() {
-                if s.local_port < 1024 {
-                    if seen_sys_ports.insert(s.local_port) {
-                        sys_list.push(s);
-                    }
-                } else if seen_app_ports.insert(s.local_port) {
-                    app_list.push(s);
-                }
-            } else {
-                let key = (s.remote_addr.clone(), s.remote_port);
-                if seen_peers.insert(key) {
-                    peer_list.push(s);
-                }
-            }
-        }
+        *port_counts.entry((s.local_port, s.pid)).or_insert(0) += 1;
     }
 
-    // Prioritize watched listening ports next
-    for &s in sockets {
-        if s.is_listening() && watched_ports.contains(&s.local_port) {
-            if s.local_port < 1024 {
-                if sys_list.len() < 14 && seen_sys_ports.insert(s.local_port) {
-                    sys_list.push(s);
-                }
-            } else if app_list.len() < 22 && seen_app_ports.insert(s.local_port) {
-                app_list.push(s);
-            }
-        }
-    }
-
-    // Fill remaining listening & peer slots
-    for &s in sockets {
-        if s.is_listening() {
-            if s.local_port < 1024 {
-                if sys_list.len() < 14 && seen_sys_ports.insert(s.local_port) {
-                    sys_list.push(s);
-                }
-            } else if app_list.len() < 22 && seen_app_ports.insert(s.local_port) {
-                app_list.push(s);
-            }
-        } else if s.remote_addr != "*" && s.remote_port > 0 {
-            let key = (s.remote_addr.clone(), s.remote_port);
-            if peer_list.len() < 20 && seen_peers.insert(key) {
-                peer_list.push(s);
-            }
-        }
-    }
-
-    sys_list.sort_by_key(|s| s.local_port);
-    app_list.sort_by_key(|s| s.local_port);
-    peer_list.sort_by(|a, b| a.remote_port.cmp(&b.remote_port).then_with(|| a.local_port.cmp(&b.local_port)));
-
-    let mut nodes: Vec<OrbitNode<'_>> = Vec::new();
-    let mut local_port_pos: HashMap<u16, Pos2> = HashMap::new();
-
-    for (i, s) in sys_list.iter().enumerate() {
-        let ang = -FRAC_PI_2 + (i as f32 / sys_list.len().max(1) as f32) * TAU;
-        let pos = Pos2::new(center.x + ang.cos() * r_sys, center.y + ang.sin() * r_sys);
-        local_port_pos.insert(s.local_port, pos);
-        nodes.push(OrbitNode {
-            socket: s,
-            pos,
-            ring: 0,
-            label: format!(":{}", s.local_port),
-            is_watched: watched_ports.contains(&s.local_port),
-        });
-    }
-
-    for (i, s) in app_list.iter().enumerate() {
-        let ang = -FRAC_PI_2 + 0.17 + (i as f32 / app_list.len().max(1) as f32) * TAU;
-        let pos = Pos2::new(center.x + ang.cos() * r_app, center.y + ang.sin() * r_app);
-        local_port_pos.insert(s.local_port, pos);
-        nodes.push(OrbitNode {
-            socket: s,
-            pos,
-            ring: 1,
-            label: format!(":{}", s.local_port),
-            is_watched: watched_ports.contains(&s.local_port),
-        });
-    }
-
-    for (i, s) in peer_list.iter().enumerate() {
-        let ang = -FRAC_PI_2 + 0.09 + (i as f32 / peer_list.len().max(1) as f32) * TAU;
-        let pos = Pos2::new(center.x + ang.cos() * r_peer, center.y + ang.sin() * r_peer);
-        let addr_short = mask_addr(&s.remote_addr, masked);
-        let short_lbl = if addr_short.len() > 14 {
-            format!("…{}", &addr_short[addr_short.len().saturating_sub(11)..])
-        } else {
-            addr_short
-        };
-        nodes.push(OrbitNode {
-            socket: s,
-            pos,
-            ring: 2,
-            label: format!("{}:{}", short_lbl, s.remote_port),
-            is_watched: watched_ports.contains(&s.local_port),
-        });
-    }
-
-    // Hit-test hover & click
-    let hit_radius = 15.0_f32;
-    let hovered_idx = hover_pos.and_then(|hp| {
-        nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, n)| {
-                let d = hp.distance(n.pos);
-                if d <= hit_radius {
-                    Some((idx, d))
-                } else {
-                    None
-                }
-            })
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(idx, _)| idx)
+    let mut seen: HashSet<(u16, u32)> = HashSet::new();
+    let mut tiles: Vec<PatchTile<'_>> = Vec::new();
+    // Prioritize selected, then watched, then listening, then active sorted by port
+    let mut ordered: Vec<&SocketEntry> = sockets.to_vec();
+    ordered.sort_by(|a, b| {
+        let a_sel = selected_socket_id == Some(a.id.as_str());
+        let b_sel = selected_socket_id == Some(b.id.as_str());
+        let a_watch = watched_ports.contains(&a.local_port);
+        let b_watch = watched_ports.contains(&b.local_port);
+        b_sel
+            .cmp(&a_sel)
+            .then_with(|| b_watch.cmp(&a_watch))
+            .then_with(|| b.is_listening().cmp(&a.is_listening()))
+            .then_with(|| a.local_port.cmp(&b.local_port))
     });
 
+    for s in ordered {
+        let key = (s.local_port, s.pid);
+        if seen.insert(key) {
+            tiles.push(PatchTile {
+                socket: s,
+                peer_count: *port_counts.get(&key).unwrap_or(&1),
+                is_watched: watched_ports.contains(&s.local_port),
+            });
+        }
+    }
+
+    // --- 1. Top IANA 0–65535 Port Spectrum Ruler (42px tall) ---
+    let ruler_h = 40.0_f32;
+    let ruler_rect = Rect::from_min_size(area.min, Vec2::new(area.width(), ruler_h));
+    let track_y = ruler_rect.min.y + 24.0;
+    let track_l = ruler_rect.min.x + 2.0;
+    let track_r = ruler_rect.max.x - 2.0;
+    let track_w = (track_r - track_l).max(60.0);
+
+    // Band boundaries & labels
+    let b1_x = track_l + track_w * 0.28;
+    let b2_x = track_l + track_w * 0.78;
+    painter.line_segment(
+        [Pos2::new(track_l, track_y), Pos2::new(track_r, track_y)],
+        Stroke::new(1.0_f32, p.rule_strong),
+    );
+    for (bx, lbl) in [
+        (track_l, "0"),
+        (b1_x, "1024"),
+        (b2_x, "49152"),
+        (track_r, "65535"),
+    ] {
+        painter.line_segment(
+            [Pos2::new(bx, track_y - 5.0), Pos2::new(bx, track_y + 5.0)],
+            Stroke::new(1.0_f32, p.rule_strong),
+        );
+        let align = if (bx - track_r).abs() < 1.0 {
+            Align2::RIGHT_BOTTOM
+        } else {
+            Align2::LEFT_BOTTOM
+        };
+        painter.text(
+            Pos2::new(bx, track_y - 9.0),
+            align,
+            lbl,
+            FontId::monospace(8.0),
+            p.ink_dim,
+        );
+    }
+    painter.text(
+        Pos2::new((track_l + b1_x) * 0.5, track_y + 11.0),
+        Align2::CENTER_CENTER,
+        "SYSTEM",
+        FontId::monospace(7.5),
+        p.ink_dim,
+    );
+    painter.text(
+        Pos2::new((b1_x + b2_x) * 0.5, track_y + 11.0),
+        Align2::CENTER_CENTER,
+        "REGISTERED",
+        FontId::monospace(7.5),
+        p.ink_dim,
+    );
+    painter.text(
+        Pos2::new((b2_x + track_r) * 0.5, track_y + 11.0),
+        Align2::CENTER_CENTER,
+        "EPHEMERAL",
+        FontId::monospace(7.5),
+        p.ink_dim,
+    );
+
+    // --- 2. Responsive Architectural Patchbay Grid ---
+    let grid_top = ruler_rect.max.y + 10.0;
+    let grid_bot = area.max.y - 18.0;
+    let grid_rect = Rect::from_min_max(Pos2::new(area.min.x, grid_top), Pos2::new(area.max.x, grid_bot));
+
+    let gap = 7.0_f32;
+    let cols = ((grid_rect.width() + gap) / 142.0).floor().clamp(2.0, 5.0) as usize;
+    let tile_w = (grid_rect.width() - gap * (cols - 1) as f32) / cols as f32;
+    let tile_h = 56.0_f32;
+    let max_rows = ((grid_rect.height() + gap) / (tile_h + gap)).floor().max(1.0) as usize;
+    let max_tiles = cols * max_rows;
+    let shown_count = tiles.len().min(max_tiles);
+
+    // Precompute tile rects & hit-test hover / click
+    let mut tile_rects: Vec<Rect> = Vec::with_capacity(shown_count);
+    for i in 0..shown_count {
+        let col = i % cols;
+        let row = i / cols;
+        let tl = Pos2::new(
+            grid_rect.min.x + col as f32 * (tile_w + gap),
+            grid_rect.min.y + row as f32 * (tile_h + gap),
+        );
+        tile_rects.push(Rect::from_min_size(tl, Vec2::new(tile_w, tile_h)));
+    }
+
+    let hovered_idx = hover_pos.and_then(|hp| tile_rects.iter().position(|r| r.contains(hp)));
     let clicked_socket_id = clicked_pos.and_then(|cp| {
-        nodes
+        tile_rects
             .iter()
-            .filter_map(|n| {
-                let d = cp.distance(n.pos);
-                if d <= hit_radius {
-                    Some((n.socket.id.clone(), d))
-                } else {
-                    None
-                }
-            })
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(id, _)| id)
+            .position(|r| r.contains(cp))
+            .map(|i| tiles[i].socket.id.clone())
     });
 
-    let focus_pid = hovered_idx.map(|i| nodes[i].socket.pid);
+    let focus_pid = hovered_idx.map(|i| tiles[i].socket.pid);
+    let max_mem = tiles
+        .iter()
+        .take(shown_count)
+        .map(|t| t.socket.memory_mb)
+        .fold(1.0_f64, f64::max);
 
-    // Draw connection hairlines + animated pulse dots along active connections
-    for (idx, n) in nodes.iter().enumerate() {
-        let is_hovered = hovered_idx == Some(idx);
-        let is_selected = selected_socket_id == Some(n.socket.id.as_str());
-        let same_pid = focus_pid == Some(n.socket.pid);
-        let origin = if n.ring == 2 {
-            local_port_pos.get(&n.socket.local_port).copied().unwrap_or(center)
-        } else {
-            center
-        };
+    // Draw port impulse ticks on the top IANA ruler (highlighting hovered / selected / same-PID)
+    for (i, t) in tiles.iter().enumerate() {
+        let tx = track_l + port_to_ruler_t(t.socket.local_port) * track_w;
+        let is_hov = hovered_idx == Some(i);
+        let is_sel = selected_socket_id == Some(t.socket.id.as_str());
+        let same_pid = focus_pid == Some(t.socket.pid);
 
-        let (stroke_w, col) = if is_hovered || is_selected {
-            (1.6_f32, p.ink)
+        let (h_up, sw, col) = if is_hov || is_sel {
+            (11.0_f32, 2.0_f32, p.ink)
         } else if same_pid {
-            (1.2_f32, p.ink_mid)
-        } else if hovered_idx.is_some() {
-            (0.8_f32, with_alpha(p.hairline, 110))
-        } else if n.ring == 2 && n.socket.is_established() {
-            (1.0_f32, p.rule_strong)
+            (9.0_f32, 1.5_f32, p.ink_mid)
+        } else if t.is_watched {
+            (8.0_f32, 1.4_f32, p.ink)
         } else {
-            (0.9_f32, with_alpha(p.rule_strong, 150))
+            (5.5_f32, 1.0_f32, p.ink_dim)
         };
-
-        painter.line_segment([origin, n.pos], Stroke::new(stroke_w, col));
-
-        // Subtle animated pulse dot traveling along active ESTABLISHED routes
-        if n.ring == 2 && n.socket.is_established() {
-            let phase = (pulse_phase * 0.42 + idx as f32 * 0.23).fract();
-            let dot_pos = Pos2::new(
-                origin.x + (n.pos.x - origin.x) * phase,
-                origin.y + (n.pos.y - origin.y) * phase,
-            );
-            let dot_col = if is_hovered || is_selected {
-                p.ink
-            } else if hovered_idx.is_some() {
-                with_alpha(p.ink_dim, 120)
-            } else {
-                p.ink
-            };
-            painter.circle_filled(dot_pos, if is_hovered { 2.6 } else { 1.9 }, dot_col);
+        painter.line_segment(
+            [Pos2::new(tx, track_y - h_up), Pos2::new(tx, track_y)],
+            Stroke::new(sw, col),
+        );
+        if is_hov || is_sel {
+            painter.circle_filled(Pos2::new(tx, track_y - h_up - 2.0), 2.2, p.ink);
         }
     }
 
-    // Draw central HOST monolith
-    let host_r = 24.0_f32;
-    let host_rect = Rect::from_center_size(center, Vec2::splat(host_r * 2.0));
-    painter.rect(
-        host_rect,
-        Rounding::same(2.0),
-        p.surface,
-        Stroke::new(1.3_f32, p.ink),
-    );
-    painter.rect_stroke(
-        host_rect.expand(4.0),
-        Rounding::same(2.0),
-        Stroke::new(1.0_f32, p.hairline),
-    );
-    painter.text(
-        Pos2::new(center.x, center.y - 6.0),
-        Align2::CENTER_CENTER,
-        "HOST",
-        FontId::monospace(9.5),
-        p.ink,
-    );
-    painter.text(
-        Pos2::new(center.x, center.y + 7.0),
-        Align2::CENTER_CENTER,
-        format!("{:02}", sockets.len()),
-        FontId::monospace(9.0),
-        p.ink_mid,
-    );
+    // Draw Patchbay Modules
+    for i in 0..shown_count {
+        let t = &tiles[i];
+        let s = t.socket;
+        let r = tile_rects[i];
+        let is_hov = hovered_idx == Some(i);
+        let is_sel = selected_socket_id == Some(s.id.as_str());
+        let same_pid = focus_pid == Some(s.pid);
+        let dimmed = hovered_idx.is_some() && !is_hov && !same_pid && !is_sel;
 
-    // Draw nodes
-    for (idx, n) in nodes.iter().enumerate() {
-        let is_hovered = hovered_idx == Some(idx);
-        let is_selected = selected_socket_id == Some(n.socket.id.as_str());
-        let same_pid = focus_pid == Some(n.socket.pid);
-        let dimmed = hovered_idx.is_some() && !is_hovered && !same_pid && !is_selected;
-
-        // Breathing pulse ring for newly detected ports
-        if n.socket.is_new {
-            let breath = 0.5 + 0.5 * (pulse_phase * 3.2).sin();
-            painter.circle_stroke(
-                n.pos,
-                7.0 + breath * 5.0,
-                Stroke::new(1.0_f32, with_alpha(p.ink, (180.0 * (1.0 - breath * 0.5)) as u8)),
-            );
-        }
-
-        let r = if is_hovered || is_selected {
-            5.5
-        } else if n.is_watched {
-            4.8
-        } else if n.ring == 2 {
-            3.5
+        let (fill, border_col, border_w, fg_main, fg_sub, fg_dim) = if is_sel {
+            (
+                p.invert_bg,
+                p.invert_bg,
+                1.2_f32,
+                p.invert_fg,
+                with_alpha(p.invert_fg, 195),
+                with_alpha(p.invert_fg, 150),
+            )
+        } else if is_hov {
+            (p.hover, p.ink, 1.4_f32, p.ink, p.ink_mid, p.ink_dim)
+        } else if same_pid {
+            (p.surface, p.rule_strong, 1.2_f32, p.ink, p.ink_mid, p.ink_dim)
+        } else if dimmed {
+            (
+                p.well,
+                with_alpha(p.hairline, 110),
+                1.0_f32,
+                p.ink_dim,
+                p.ink_dim,
+                with_alpha(p.ink_dim, 120),
+            )
         } else {
-            4.0
+            (
+                p.surface,
+                if t.is_watched { p.rule_strong } else { p.hairline },
+                1.0_f32,
+                p.ink,
+                p.ink_mid,
+                p.ink_dim,
+            )
         };
 
-        if is_hovered || is_selected {
-            painter.rect_stroke(
-                Rect::from_center_size(n.pos, Vec2::splat(18.0)),
-                Rounding::ZERO,
-                Stroke::new(1.0_f32, p.ink),
-            );
-            painter.circle_filled(n.pos, r, p.invert_bg);
-            painter.circle_filled(n.pos, 2.0, p.invert_fg);
-        } else if n.ring == 2 {
-            let c = if dimmed { p.hairline } else if n.socket.is_established() { p.ink } else { p.ink_mid };
-            painter.circle_filled(n.pos, r, p.well);
-            painter.circle_stroke(n.pos, r, Stroke::new(1.2_f32, c));
-        } else {
-            let fill = if dimmed {
-                p.hairline
-            } else if n.is_watched {
-                p.ink
-            } else if n.ring == 0 {
-                p.ink
+        painter.rect(r, Rounding::same(2.0), fill, Stroke::new(border_w, border_col));
+
+        // Subtle left accent rail for watched or newly appeared ports
+        if t.is_watched || s.is_new {
+            let alpha = if s.is_new {
+                (160.0 + 95.0 * (0.5 + 0.5 * (pulse_phase * 3.0).sin())) as u8
             } else {
-                p.ink_mid
+                255
             };
+            let rail_col = if is_sel { p.invert_fg } else { with_alpha(p.ink, alpha) };
             painter.rect_filled(
-                Rect::from_center_size(n.pos, Vec2::splat(r * 1.9)),
+                Rect::from_min_size(r.min, Vec2::new(2.5, r.height())),
                 Rounding::ZERO,
-                fill,
+                rail_col,
             );
         }
 
-        // Draw crisp micro-label outward from center
-        let dir = (n.pos - center).normalized();
-        let show_label = is_hovered || is_selected || n.is_watched || n.ring < 2 || nodes.len() <= 24;
-        if show_label && !dimmed {
-            let offset = if n.ring == 2 { 11.0 } else { 10.0 };
-            let lp = n.pos + dir * offset;
-            let align = if dir.x.abs() < 0.25 {
-                if dir.y < 0.0 { Align2::CENTER_BOTTOM } else { Align2::CENTER_TOP }
-            } else if dir.x >= 0.0 {
-                Align2::LEFT_CENTER
-            } else {
-                Align2::RIGHT_CENTER
-            };
-            let lbl_col = if is_hovered || is_selected {
-                p.ink
-            } else if n.is_watched {
-                p.ink
-            } else {
-                p.ink_mid
-            };
-            painter.text(lp, align, &n.label, FontId::monospace(8.5), lbl_col);
-        }
+        // Top-left: Large crisp Port Number
+        painter.text(
+            Pos2::new(r.min.x + 10.0, r.min.y + 16.0),
+            Align2::LEFT_CENTER,
+            format!(":{}", s.local_port),
+            FontId::monospace(13.5),
+            fg_main,
+        );
+
+        // Top-right: Proto + Listening/Active pip
+        let badge_txt = if s.is_listening() {
+            format!("{} ■", s.proto.label())
+        } else if t.peer_count > 1 {
+            format!("×{}", t.peer_count)
+        } else {
+            s.proto.label().to_string()
+        };
+        painter.text(
+            Pos2::new(r.max.x - 8.0, r.min.y + 14.0),
+            Align2::RIGHT_CENTER,
+            badge_txt,
+            FontId::monospace(8.5),
+            fg_dim,
+        );
+
+        // Bottom-left: Process Name
+        let max_chars = ((tile_w - 58.0) / 6.3).floor().max(6.0) as usize;
+        painter.text(
+            Pos2::new(r.min.x + 10.0, r.max.y - 16.0),
+            Align2::LEFT_CENTER,
+            truncate_str(&s.process_name, max_chars),
+            FontId::proportional(11.0),
+            fg_sub,
+        );
+
+        // Bottom-right: Service tag or PID
+        let right_sub = if s.service != "—" {
+            s.service.to_string()
+        } else {
+            format!("#{}", s.pid)
+        };
+        painter.text(
+            Pos2::new(r.max.x - 8.0, r.max.y - 16.0),
+            Align2::RIGHT_CENTER,
+            truncate_str(&right_sub, 8),
+            FontId::monospace(8.5),
+            fg_dim,
+        );
+
+        // Bottom 2px proportional memory bar inside each module
+        let mem_ratio = ((s.memory_mb / max_mem) as f32).clamp(0.04, 1.0);
+        let bar_y = r.max.y - 4.0;
+        let bar_w = (r.width() - 16.0) * mem_ratio;
+        let bar_col = if is_sel {
+            with_alpha(p.invert_fg, 140)
+        } else if dimmed {
+            with_alpha(p.hairline, 90)
+        } else {
+            p.rule_strong
+        };
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(r.min.x + 8.0, bar_y), Vec2::new(bar_w, 2.0)),
+            Rounding::ZERO,
+            bar_col,
+        );
     }
 
-    // Hover callout badge in top-left of content area
-    let mut hovered_telemetry = None;
-    if let Some(idx) = hovered_idx {
-        let s = nodes[idx].socket;
+    // Hover telemetry
+    let hovered_telemetry = hovered_idx.map(|i| {
+        let t = &tiles[i];
+        let s = t.socket;
         let svc = if s.service != "—" { format!(" ({})", s.service) } else { String::new() };
-        let info = if s.is_listening() {
+        if s.is_listening() {
             format!(
-                "{} :{}{svc}  ·  {} [PID {}]",
+                "{} :{}{svc}  ·  {} [PID {}]  ·  {:.1} MB",
                 s.proto.label(),
                 s.local_port,
                 s.process_name,
-                s.pid
+                s.pid,
+                s.memory_mb
             )
         } else {
             format!(
@@ -563,21 +538,20 @@ fn draw_mode_orbit(
                 s.process_name,
                 s.pid
             )
-        };
-        draw_hover_tag(painter, Pos2::new(area.min.x + 4.0, area.min.y + 4.0), &info, p);
-        hovered_telemetry = Some(info);
-    }
+        }
+    });
 
-    // Bottom-left legend
+    // Clean bottom summary line
+    let overflow = tiles.len().saturating_sub(shown_count);
+    let footer = if overflow > 0 {
+        format!("PORTS {:02} (+{} MORE)  ·  HOVER GROUPS BY PID", tiles.len(), overflow)
+    } else {
+        format!("PORTS {:02}  ·  HOVER GROUPS BY PID  ·  CLICK TO INSPECT", tiles.len())
+    };
     painter.text(
-        Pos2::new(area.min.x + 2.0, area.max.y - 4.0),
+        Pos2::new(area.min.x + 2.0, area.max.y - 2.0),
         Align2::LEFT_BOTTOM,
-        format!(
-            "SYS {:02}  ·  APP {:02}  ·  PEERS {:02}  ·  CLICK NODE TO INSPECT",
-            sys_list.len(),
-            app_list.len(),
-            peer_list.len()
-        ),
+        footer,
         FontId::monospace(8.5),
         p.ink_dim,
     );
@@ -1446,68 +1420,47 @@ pub fn generate_poster_svg(
     let ph = 590.0_f64;
 
     match mode {
-        VizMode::Orbit => {
-            let cx = px + pw * 0.5;
-            let cy = py + ph * 0.5;
-            let max_r = ph * 0.44;
-            let r_sys = max_r * 0.36;
-            let r_app = max_r * 0.67;
-            let r_peer = max_r * 0.96;
-
+        VizMode::Patch => {
+            let tx_l = px + 28.0;
+            let tx_w = pw - 56.0;
+            let ty = py + 54.0;
             body.push_str(&format!(
-                r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{hairline}" stroke-width="1"/>
-<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{hairline}" stroke-width="1"/>
-<circle cx="{cx:.1}" cy="{cy:.1}" r="{r_sys:.1}" fill="none" stroke="{hairline}" stroke-width="1"/>
-<circle cx="{cx:.1}" cy="{cy:.1}" r="{r_app:.1}" fill="none" stroke="{hairline}" stroke-width="1"/>
-<circle cx="{cx:.1}" cy="{cy:.1}" r="{r_peer:.1}" fill="none" stroke="{strong}" stroke-width="1.2"/>"#,
-                cx - r_peer - 20.0, cy, cx + r_peer + 20.0, cy,
-                cx, cy - r_peer - 16.0, cx, cy + r_peer + 16.0,
+                r#"<line x1="{tx_l:.1}" y1="{ty:.1}" x2="{:.1}" y2="{ty:.1}" stroke="{strong}" stroke-width="1.2"/>"#,
+                tx_l + tx_w
             ));
-
-            let sys_s: Vec<&&SocketEntry> = visible_sockets.iter().filter(|s| s.is_listening() && s.local_port < 1024).take(14).collect();
-            let app_s: Vec<&&SocketEntry> = visible_sockets.iter().filter(|s| s.is_listening() && s.local_port >= 1024).take(20).collect();
-            let peer_s: Vec<&&SocketEntry> = visible_sockets.iter().filter(|s| !s.is_listening() && s.remote_port > 0).take(18).collect();
-
-            for (i, s) in sys_s.iter().enumerate() {
-                let ang = -std::f64::consts::FRAC_PI_2 + (i as f64 / sys_s.len().max(1) as f64) * std::f64::consts::TAU;
-                let nx = cx + ang.cos() * r_sys;
-                let ny = cy + ang.sin() * r_sys;
+            let mut seen_svg: HashSet<(u16, u32)> = HashSet::new();
+            let mut unique: Vec<&SocketEntry> = Vec::new();
+            for &s in visible_sockets {
+                if seen_svg.insert((s.local_port, s.pid)) {
+                    unique.push(s);
+                }
+            }
+            for s in &unique {
+                let x = tx_l + port_to_ruler_t(s.local_port) as f64 * tx_w;
                 body.push_str(&format!(
-                    r#"<line x1="{cx:.1}" y1="{cy:.1}" x2="{nx:.1}" y2="{ny:.1}" stroke="{strong}" stroke-width="1"/>
-<rect x="{:.1}" y="{:.1}" width="8" height="8" fill="{ink}"/>
-<text x="{:.1}" y="{:.1}" fill="{ink_mid}" font-size="11" text-anchor="middle">:{}</text>"#,
-                    nx - 4.0, ny - 4.0, nx + ang.cos() * 18.0, ny + ang.sin() * 18.0 + 4.0, s.local_port
+                    r#"<line x1="{x:.1}" y1="{:.1}" x2="{x:.1}" y2="{ty:.1}" stroke="{ink}" stroke-width="1.4"/>"#,
+                    ty - 12.0
                 ));
             }
-            for (i, s) in app_s.iter().enumerate() {
-                let ang = -std::f64::consts::FRAC_PI_2 + 0.17 + (i as f64 / app_s.len().max(1) as f64) * std::f64::consts::TAU;
-                let nx = cx + ang.cos() * r_app;
-                let ny = cy + ang.sin() * r_app;
+            let cols = 5usize;
+            let gap = 12.0_f64;
+            let tw = (tx_w - gap * (cols - 1) as f64) / cols as f64;
+            let th = 72.0_f64;
+            for (i, s) in unique.iter().take(25).enumerate() {
+                let c = i % cols;
+                let r = i / cols;
+                let rx = tx_l + c as f64 * (tw + gap);
+                let ry = ty + 34.0 + r as f64 * (th + gap);
                 body.push_str(&format!(
-                    r#"<line x1="{cx:.1}" y1="{cy:.1}" x2="{nx:.1}" y2="{ny:.1}" stroke="{hairline}" stroke-width="1"/>
-<rect x="{:.1}" y="{:.1}" width="7" height="7" fill="{ink_mid}"/>
-<text x="{:.1}" y="{:.1}" fill="{ink_mid}" font-size="10" text-anchor="middle">:{}</text>"#,
-                    nx - 3.5, ny - 3.5, nx + ang.cos() * 18.0, ny + ang.sin() * 18.0 + 4.0, s.local_port
+                    r#"<rect x="{rx:.1}" y="{ry:.1}" width="{tw:.1}" height="{th:.1}" rx="2" fill="{bg}" stroke="{hairline}" stroke-width="1.1"/>
+<text x="{:.1}" y="{:.1}" fill="{ink}" font-size="16" font-weight="600">:{}</text>
+<text x="{:.1}" y="{:.1}" fill="{ink_dim}" font-size="10" text-anchor="end">{}</text>
+<text x="{:.1}" y="{:.1}" fill="{ink_mid}" font-size="11">{}</text>"#,
+                    rx + 12.0, ry + 26.0, s.local_port,
+                    rx + tw - 10.0, ry + 22.0, s.proto.label(),
+                    rx + 12.0, ry + 54.0, svg_escape(&truncate_str(&s.process_name, 16))
                 ));
             }
-            for (i, s) in peer_s.iter().enumerate() {
-                let ang = -std::f64::consts::FRAC_PI_2 + 0.09 + (i as f64 / peer_s.len().max(1) as f64) * std::f64::consts::TAU;
-                let nx = cx + ang.cos() * r_peer;
-                let ny = cy + ang.sin() * r_peer;
-                body.push_str(&format!(
-                    r#"<line x1="{cx:.1}" y1="{cy:.1}" x2="{nx:.1}" y2="{ny:.1}" stroke="{strong}" stroke-width="0.9" stroke-dasharray="3 3"/>
-<circle cx="{nx:.1}" cy="{ny:.1}" r="4" fill="{well}" stroke="{ink}" stroke-width="1.3"/>
-<text x="{:.1}" y="{:.1}" fill="{ink_dim}" font-size="10" text-anchor="middle">:{}</text>"#,
-                    nx + ang.cos() * 18.0, ny + ang.sin() * 18.0 + 4.0, s.remote_port
-                ));
-            }
-
-            body.push_str(&format!(
-                r#"<rect x="{:.1}" y="{:.1}" width="64" height="64" rx="2" fill="{bg}" stroke="{ink}" stroke-width="1.6"/>
-<text x="{cx:.1}" y="{:.1}" fill="{ink}" font-size="12" font-weight="600" text-anchor="middle">HOST</text>
-<text x="{cx:.1}" y="{:.1}" fill="{ink_mid}" font-size="11" text-anchor="middle">{:02}</text>"#,
-                cx - 32.0, cy - 32.0, cy - 4.0, cy + 14.0, visible_sockets.len()
-            ));
         }
         VizMode::Circuit => {
             let mut pids: Vec<u32> = Vec::new();

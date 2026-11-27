@@ -18,7 +18,7 @@ All four visualizers live inside a unified crop-marked gallery plate and support
 
 | Mode | Cutout | Interaction |
 |---|---|---|
-| **`01 ORBIT`** | `[ ORBIT ]` | Concentric polar scope (`SYS <1024`, `APP`, `PEER`) with animated pulse dots along active connections; hover isolates routes, click selects socket |
+| **`01 PATCH`** | `[ PATCH ]` | Architectural port patchbay tile grid + `0–65535` IANA spectrum ruler; hover groups same-PID ports, click inspects socket |
 | **`02 CIRCUIT`** | `[ CIRCUIT ]` | Process-to-port 45°/90° octilinear bus schematic; hover a process block to isolate all sockets of its PID, click any block/pad to inspect |
 | **`03 TIMELINE`** | `[ TIMELINE ]` | 4-channel stacked live oscilloscope (`LISTEN`, `ACTIVE`, `RX RATE`, `TX RATE`) over a 60-sample rolling window with vertical hover scrubber |
 | **`04 CONSOLE`** | `[ CONSOLE ]` | Clean monochrome fixed-width live socket table with blinking cursor; hover highlights row, click selects socket |

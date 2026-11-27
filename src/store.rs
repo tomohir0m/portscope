@@ -5,7 +5,8 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VizMode {
-    Orbit,
+    #[serde(alias = "Orbit")]
+    Patch,
     Circuit,
     Timeline,
     Console,
@@ -14,7 +15,7 @@ pub enum VizMode {
 impl VizMode {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Orbit => "01 ORBIT",
+            Self::Patch => "01 PATCH",
             Self::Circuit => "02 CIRCUIT",
             Self::Timeline => "03 TIMELINE",
             Self::Console => "04 CONSOLE",
@@ -23,7 +24,7 @@ impl VizMode {
 
     pub fn cutout(&self) -> &'static str {
         match self {
-            Self::Orbit => "ORBIT",
+            Self::Patch => "PATCH",
             Self::Circuit => "CIRCUIT",
             Self::Timeline => "TIMELINE",
             Self::Console => "CONSOLE",
@@ -31,7 +32,7 @@ impl VizMode {
     }
 
     pub fn all() -> &'static [VizMode] {
-        &[Self::Orbit, Self::Circuit, Self::Timeline, Self::Console]
+        &[Self::Patch, Self::Circuit, Self::Timeline, Self::Console]
     }
 }
 
@@ -91,7 +92,7 @@ impl Default for AppSettings {
         Self {
             dark_mode: true,
             font_index: 0,
-            viz_mode: VizMode::Orbit,
+            viz_mode: VizMode::Patch,
             refresh_interval: RefreshInterval::Sec2,
             privacy_mask: false,
             show_ipv6: true,
